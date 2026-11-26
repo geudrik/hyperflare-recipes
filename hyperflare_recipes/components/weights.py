@@ -45,6 +45,8 @@ for _container, _fields in (
     ('b12x.moe._shared.kernels.w4a16.prepare.TrellisWeightState',
      ('gate_suh', 'up_suh', 'intermediate_rotations', 'down_svh',
       'fc1_pair_modes', 'fc2_pair_modes')),
+    ('b12x.moe._shared.kernels.w4a16.prepare.PreparedTrellis256DenseWeight',
+     ('trellis', 'suh', 'svh')),
     ('b12x.moe.fused_moe.weights.PreparedExperts', ('_impl',)),
     # b12x packed linear weight objects hold the stored projection bytes.
     ('b12x.gemm.blockscaled._linear.MXFP8LinearWeight', ('weight',)),
@@ -854,6 +856,15 @@ class DirectWeightLoader:
             bits.append(int(scalar.reshape(()).view(torch.int32).item()))
         return tuple(bits)
 
+    def _exl3_calibration(self, prefix):
+        import torch
+
+        entry = self.quantization[prefix]
+        suh = self._sources[f"{prefix}.suh"]
+        if suh.dtype != torch.float16 or suh.ndim != 1:
+            raise ValueError(f"{prefix}.suh must be a float16 vector")
+        return entry["codebook"], int(entry["bits"]), bytes(suh.contiguous().view(torch.uint8).tolist())
+
     def _load_tensor_fp8_group(self, prefixes, *, row_ranges=None, columns=None, temporary=False):
         import torch
         from b12x.gemm.blockscaled import pack_weight
@@ -919,6 +930,120 @@ class DirectWeightLoader:
         packed = pack_weight(values, combined_scale, recipe="tensor_fp8", allocate=allocate)
         return TensorFP8Weight(packed, input_scale)
 
+    def _load_exl3_group(self, prefixes, *, row_ranges=None, columns=None, temporary=False):
+        import torch
+        from b12x.gemm import trellis_linear
+        from ignition.preparation import provenance
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+        prefixes = tuple(prefixes)
+        ranges = (None,) * len(prefixes) if row_ranges is None else tuple(row_ranges)
+        if not prefixes or len(prefixes) != len(ranges):
+            raise ValueError("EXL3 projection group requires matching prefixes and row ranges")
+        first_entry = self.quantization[prefixes[0]]
+        codebook = first_entry["codebook"]
+        bits = int(first_entry["bits"])
+        calibration = self._exl3_calibration(prefixes[0])
+        if any(self._exl3_calibration(prefix) != calibration for prefix in prefixes[1:]):
+            raise ValueError(
+                "fused EXL3 projections require bitwise-identical codebook, bit width, and input Hadamard scales (suh)"
+            )
+        parts = []
+        logical_k = None
+        c0_k16 = c1_k16 = c0 = c1 = None
+        for prefix, row_range in zip(prefixes, ranges, strict=True):
+            entry = self.quantization[prefix]
+            if (entry["codebook"], int(entry["bits"])) != (codebook, bits):
+                raise ValueError("fused EXL3 projections must share codebook and bit width")
+            trellis_src = self._sources[f"{prefix}.trellis"]
+            suh_src = self._sources[f"{prefix}.suh"]
+            svh_src = self._sources[f"{prefix}.svh"]
+            if trellis_src.ndim != 3 or trellis_src.dtype != torch.int16 or trellis_src.shape[2] != 16 * bits:
+                raise ValueError(f"{prefix}: EXL3 trellis payload must be int16 [K/16, N/16, {16 * bits}]")
+            k, n = trellis_src.shape[0] * 16, trellis_src.shape[1] * 16
+            if (suh_src.dtype != torch.float16 or suh_src.shape != (k,)
+                    or svh_src.dtype != torch.float16 or svh_src.shape != (n,)):
+                raise ValueError(f"{prefix}: EXL3 suh/svh must be float16 vectors matching [K] and [N]")
+            r0, r1 = _aligned_range(row_range, n, 128)
+            col0, col1 = _aligned_range(columns, k, 128)
+            if logical_k is None:
+                logical_k = col1 - col0
+                c0, c1 = col0, col1
+                c0_k16, c1_k16 = col0 // 16, col1 // 16
+            elif (col0, col1) != (c0, c1):
+                raise ValueError("fused EXL3 projections must share input column range")
+            parts.append((prefix, trellis_src, suh_src, svh_src, r0, r1))
+
+        total_rows = sum(r1 - r0 for *_, r0, r1 in parts)
+        empty = torch.empty if temporary else persistent_empty
+        zeros = torch.zeros if temporary else persistent_zeros
+        trellis_buf = empty((logical_k // 16, total_rows // 16, 16 * bits), dtype=torch.int16, device=self.device)
+        suh_buf = empty((logical_k,), dtype=torch.float16, device=self.device)
+        svh_buf = empty((total_rows,), dtype=torch.float16, device=self.device)
+
+        n16_offset = 0
+        row_offset = 0
+        trellis_sources, svh_sources = [], []
+        for idx, (prefix, trellis_src, suh_src, svh_src, r0, r1) in enumerate(parts):
+            n16_span = (r1 - r0) // 16
+            self._copy(
+                trellis_buf[:, n16_offset : n16_offset + n16_span, :],
+                trellis_src[c0_k16:c1_k16, r0 // 16 : r1 // 16, :],
+            )
+            self._copy(svh_buf[row_offset : row_offset + (r1 - r0)], svh_src[r0:r1])
+            if idx == 0:
+                self._copy(suh_buf, suh_src[c0:c1])
+            trellis_sources.append(dict(
+                tensor=f"{prefix}.trellis",
+                ranges=((c0_k16, c1_k16), (r0 // 16, r1 // 16), (0, 16 * bits)),
+            ))
+            svh_sources.append(dict(tensor=f"{prefix}.svh", ranges=((r0, r1),)))
+            n16_offset += n16_span
+            row_offset += r1 - r0
+        self._session.flush()
+
+        dummy_scale = zeros((4,), dtype=torch.uint8, device=self.device)
+        prepared = trellis_linear.prepare_weight(
+            trellis_buf,
+            suh_buf,
+            svh_buf,
+            codebook=codebook,
+            params_dtype=torch.float16,
+            dummy_scale=dummy_scale,
+        )
+        if not temporary:
+            prepared = replace(
+                prepared,
+                global_scale=persistent_copy(prepared.global_scale),
+                workspace=persistent_zeros(prepared.workspace.shape, torch.int32, self.device),
+            )
+        for tensor in (prepared.trellis, prepared.suh, prepared.svh, prepared.scale, prepared.global_scale, prepared.workspace):
+            record_numeric_tensor(tensor)
+
+        params = dict(format="exl3", group_size=128)
+        provenance.record_sources(
+            prepared.trellis,
+            trellis_sources,
+            packing="exl3",
+            statistics_domain="tensor",
+            concatenation_axis=1 if len(trellis_sources) > 1 else None,
+            packing_parameters=params,
+        )
+        provenance.record_sources(
+            prepared.suh,
+            [dict(tensor=f"{parts[0][0]}.suh", ranges=((c0, c1),))],
+            packing="float16",
+            statistics_domain="tensor",
+        )
+        provenance.record_sources(
+            prepared.svh,
+            svh_sources,
+            packing="float16",
+            statistics_domain="tensor",
+            concatenation_axis=0 if len(svh_sources) > 1 else None,
+        )
+        return prepared
+
     @contextmanager
     def _loading_display(self):
         from b12x.loader import CheckpointDisplay
@@ -982,7 +1107,7 @@ class DirectWeightLoader:
                     needs_values=lambda entry: (
                         entry.name.endswith((
                             ".weight_scale_2", ".input_scale", ".weight_global_scale", ".input_global_scale",
-                            "_weight_scale_2", "_input_scale"))
+                            "_weight_scale_2", "_input_scale", ".suh"))
                         or (entry.name.endswith(".weight_scale") and prod(entry.shape) == 1)
                     ),
                 ))
@@ -1009,10 +1134,13 @@ class DirectWeightLoader:
                     raise
             return self._stack.__exit__(*exc)
         finally:
+            import gc
+
             self._stack = None
             self._session = None
             self._display = self._load_stats = None
             self._sources.clear()
+            gc.collect()
 
     def _require_open(self):
         if self._session is None:
@@ -1145,6 +1273,9 @@ class DirectWeightLoader:
                                                temporary=temporary)
         if fmt == "nvfp4":
             return self._load_nvfp4_group(prefixes, row_ranges=row_ranges, columns=column_range, temporary=temporary)
+        if fmt == "exl3":
+            return self._load_exl3_group(prefixes, row_ranges=tuple(row_ranges), columns=column_range,
+                                         temporary=temporary)
         if fmt in ("iq2_xxs", "q8_0"):
             from b12x._lib.quant.block_codec import block_codec
 

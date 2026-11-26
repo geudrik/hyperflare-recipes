@@ -49,7 +49,8 @@ class Scratch:
         return cls(zeros((tokens, config.hidden)), zeros((rows, config.hidden)),
                    zeros((rows, config.vocabulary)),
                    GDNScratch.allocate(tokens, device, hidden_size=config.hidden,
-                                       pack_ba=config.pack_gdn_inputs), quantized)
+                                       pack_ba=config.pack_gdn_inputs,
+                                       pack_qkvz=config.pack_gdn_qkvz), quantized)
 
     def rows(self, tokens, rows):
         return Scratch(self.activations[:tokens], self.hidden[:rows], self.logits[:rows], self.gdn.rows(tokens), self.quantized)

@@ -77,17 +77,26 @@ class GDNScratch:
 
     @classmethod
     def allocate(cls, tokens: int, device: torch.device, *, world_size=1, hidden_size=2560, buffers=None,
-                 output=None, pack_ba=False) -> GDNScratch:
+                 output=None, pack_ba=False, pack_qkvz=True) -> GDNScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("GDN token capacity must be positive")
         def zeros(width):
             return (torch.zeros((tokens, width), device=device, dtype=torch.bfloat16) if buffers is None
                     else buffers.zeros((tokens, width), torch.bfloat16))
         if pack_ba:
+            if not pack_qkvz:
+                raise ValueError("combined GDN B/A packing requires packed QKV/Z scratch")
             packed = zeros(16480 // world_size)
             qkvz, ba = packed.split((16384 // world_size, 96 // world_size), dim=-1)
-        else:
+            qkv, z = qkvz[:, :10240 // world_size], qkvz[:, 10240 // world_size:]
+        elif pack_qkvz:
             qkvz = zeros(16384 // world_size)
+            ba = zeros(96 // world_size)
+            qkv, z = qkvz[:, :10240 // world_size], qkvz[:, 10240 // world_size:]
+        else:
+            qkv = zeros(10240 // world_size)
+            z = zeros(6144 // world_size)
+            qkvz = zeros(0)
             ba = zeros(96 // world_size)
         convolved, recurrence, gated = (
             zeros(width)
@@ -96,7 +105,7 @@ class GDNScratch:
         prefill = PrefillBuffers.allocate(tokens if sm103.is_sm103(device) else 0, device,
                                          key_heads=16 // world_size, value_heads=48 // world_size,
                                          buffers=buffers)
-        return cls(qkvz[:, :10240 // world_size], convolved, qkvz[:, 10240 // world_size:], ba[:, 48 // world_size:], ba[:, :48 // world_size],
+        return cls(qkv, convolved, z, ba[:, 48 // world_size:], ba[:, :48 // world_size],
                    recurrence, gated, output, qkvz, ba, prefill.query, prefill.key, prefill.value, prefill.decay,
                    prefill.beta)
 
@@ -207,12 +216,36 @@ class PreparedGDN:
             raise ValueError("GDN source must be BF16 with the module's hidden width")
         if self.device.type != "cuda":
             raise ValueError("prepared GDN requires CUDA")
-        widths = tuple(width if index == 7 else width // world_size for index, width in
-                       enumerate((10240, 10240, 6144, 48, 48, 6144, 6144, module.hidden_size, 16384, 96)))
-        qkvz_stride, ba_stride = scratch.projected_qkvz.stride(0), scratch.projected_ba.stride(0)
-        if qkvz_stride < 16384 // world_size or ba_stride < 96 // world_size:
+        self.fused_qkvzba = "in_proj_qkvzba" in projections
+        self.fused_qkvz = "in_proj_qkvz" in projections
+        expected = ({"in_proj_qkvzba"} if self.fused_qkvzba else
+                    {"in_proj_qkvz", "in_proj_ba"} if self.fused_qkvz else
+                    {"in_proj_qkv", "in_proj_z", "in_proj_ba"})
+        expected.add("out_proj")
+        if set(projections) != expected:
+            raise ValueError("GDN requires QKV/Z, packed B/A, and output projection weights")
+        unpacked_qkvz = (
+            not self.fused_qkvzba
+            and not self.fused_qkvz
+            and partitions is None
+            and tuple(scratch.projected_qkvz.shape) == (self.tokens, 0)
+        )
+        ba_stride = scratch.projected_ba.stride(0)
+        if ba_stride < 96 // world_size:
             raise ValueError("GDN projection row strides must cover their complete outputs")
-        strides = (qkvz_stride, 10240 // world_size, qkvz_stride, ba_stride, ba_stride,
+        if unpacked_qkvz:
+            qkv_stride, z_stride, qkvz_width, qkvz_stride = (
+                10240 // world_size, 6144 // world_size, 0, 0)
+        else:
+            qkvz_width = 16384 // world_size
+            qkvz_stride = scratch.projected_qkvz.stride(0)
+            if qkvz_stride < qkvz_width:
+                raise ValueError("GDN projection row strides must cover their complete outputs")
+            qkv_stride = z_stride = qkvz_stride
+        widths = (10240 // world_size, 10240 // world_size, 6144 // world_size, 48 // world_size,
+                  48 // world_size, 6144 // world_size, 6144 // world_size, module.hidden_size,
+                  qkvz_width, 96 // world_size)
+        strides = (qkv_stride, 10240 // world_size, z_stride, ba_stride, ba_stride,
                    6144 // world_size, 6144 // world_size, module.hidden_size, qkvz_stride, ba_stride)
         # Projection operands; the chunked-prefill buffers are validated where they are used.
         projected = [field for field in fields(scratch) if not field.name.startswith("prefill_")]
@@ -222,7 +255,7 @@ class PreparedGDN:
                 tensor.device != self.device
                 or tensor.dtype != torch.bfloat16
                 or tuple(tensor.shape) != (self.tokens, width)
-                or tensor.stride() != (stride, 1)
+                or (width > 0 and tensor.stride() != (stride, 1))
             ):
                 raise ValueError(
                     f"GDN scratch {field.name} has incompatible shape, dtype, or layout"
@@ -271,14 +304,6 @@ class PreparedGDN:
             raise ValueError(
                 "GDN preparation requires zero live token and sequence counts"
             )
-        self.fused_qkvzba = "in_proj_qkvzba" in projections
-        self.fused_qkvz = "in_proj_qkvz" in projections
-        expected = ({"in_proj_qkvzba"} if self.fused_qkvzba else
-                    {"in_proj_qkvz", "in_proj_ba"} if self.fused_qkvz else
-                    {"in_proj_qkv", "in_proj_z", "in_proj_ba"})
-        expected.add("out_proj")
-        if set(projections) != expected:
-            raise ValueError("GDN requires QKV/Z, packed B/A, and output projection weights")
 
         from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
 

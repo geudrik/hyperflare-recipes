@@ -94,3 +94,41 @@ def test_tensor_fp8_mixed_group_fuses_identical_scales_only(tmp_path):
         mixed = loader.load_mixed_linear_group(("a", "b", "c"))
         assert isinstance(mixed, GroupedLinearWeights)
         assert mixed.widths == (192, 64)
+
+
+@pytest.mark.parametrize("rows,strided", [(1, True), (17, True), (128, False)])
+@torch.no_grad()
+def test_tensor_fp8_functional_compiled_honors_output_layout(tmp_path, rows, strided):
+    from b12x.preparation import PreparationSession
+    from ignition.preparation.compilation import compile_forward
+
+    g = torch.Generator().manual_seed(313)
+    values = torch.randn((128, 256), generator=g).mul(10).to(torch.float8_e4m3fn)
+    tensors = {
+        "proj.weight": values,
+        "proj.weight_scale": torch.tensor(0.02),
+        "proj.input_scale": torch.tensor(0.03),
+    }
+    save_file(tensors, str(tmp_path / "weights.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": sum(t.nbytes for t in tensors.values())},
+        "weight_map": {name: "weights.safetensors" for name in tensors}}))
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": {
+        "quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": {"proj": {"quant_algo": "FP8"}}}}))
+    with DirectWeightLoader(inspect_indexed_checkpoint(tmp_path), "cuda:0") as loader:
+        weight = loader.load_linear("proj")
+    source = torch.randn((rows, 256), generator=g, dtype=torch.bfloat16).cuda()
+    backing = torch.empty((rows, 192 if strided else 128), dtype=torch.bfloat16, device="cuda")
+    output = backing[:, :128]
+    with PreparationSession(device=source.device, autotune=False, compile_workers=0) as session:
+        proj = TensorFP8Projection(source, weight, output, session=session, name="func-fp8").functional(session=session)
+        assert proj.use_scaled_mm == (rows >= 128 and not strided)
+        compiled = compile_forward(lambda: proj(source))
+        actual = compiled()
+        torch.cuda.synchronize()
+    if rows > 1 and strided:
+        assert actual.stride() == (192, 1)
+    quantized = (source.cpu().float() / 0.03).clamp(-448, 448).to(torch.float8_e4m3fn)
+    expected = (quantized.float() @ values.float().T) * (0.02 * 0.03)
+    torch.testing.assert_close(actual.float().cpu(), expected, rtol=0.015, atol=0.03)

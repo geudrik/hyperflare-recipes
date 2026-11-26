@@ -126,6 +126,17 @@ class ModelConfig:
         return self.text["vocab_size"]
 
     @property
+    def pack_gdn_qkvz(self):
+        from ignition.preparation.quantization import linear_format
+
+        names = tuple(f"{TEXT_PREFIX}.layers.{index}.linear_attn.in_proj_{part}"
+                      for index, kind in enumerate(self.layers) if kind == "linear_attention"
+                      for part in ("qkv", "z"))
+        return bool(names) and all(name in self.quantization
+                                   and linear_format(self.quantization, name) == "mxfp8"
+                                   for name in names)
+
+    @property
     def pack_gdn_inputs(self):
         from ignition.preparation.quantization import linear_format
 

@@ -67,10 +67,17 @@ class ModelWeights:
                 f"layers.{index}.mlp.": tuple(TEXT_PREFIX + f".layers.{index}.mlp." + field
                                             for field in ("gate_proj", "up_proj"))
                 for index in range(len(tree.layers))
-                if all(loader.linear_format(TEXT_PREFIX + f".layers.{index}.mlp." + field) == "nvfp4"
-                       for field in ("gate_proj", "up_proj"))
-                and loader._nvfp4_calibration(TEXT_PREFIX + f".layers.{index}.mlp.gate_proj")
-                    == loader._nvfp4_calibration(TEXT_PREFIX + f".layers.{index}.mlp.up_proj")
+                if (
+                    all(loader.linear_format(TEXT_PREFIX + f".layers.{index}.mlp." + field) == "nvfp4"
+                        for field in ("gate_proj", "up_proj"))
+                    and loader._nvfp4_calibration(TEXT_PREFIX + f".layers.{index}.mlp.gate_proj")
+                        == loader._nvfp4_calibration(TEXT_PREFIX + f".layers.{index}.mlp.up_proj")
+                ) or (
+                    all(loader.linear_format(TEXT_PREFIX + f".layers.{index}.mlp." + field) == "exl3"
+                        for field in ("gate_proj", "up_proj"))
+                    and loader._exl3_calibration(TEXT_PREFIX + f".layers.{index}.mlp.gate_proj")
+                        == loader._exl3_calibration(TEXT_PREFIX + f".layers.{index}.mlp.up_proj")
+                )
             }
             grouped_names = {part.removeprefix(TEXT_PREFIX + ".") + ".weight"
                              for parts in mlp_groups.values() for part in parts}
@@ -114,9 +121,16 @@ class ModelWeights:
                         raise ValueError(f"{name}: checkpoint projection shape differs from the model")
                     continue
                 if name in grouped_names:
-                    stored = manifest.tensors[TEXT_PREFIX + "." + name].shape
-                    if len(stored) != 2 or (stored[0], 2 * stored[1]) != tuple(parameter.shape):
-                        raise ValueError(f"{name}: checkpoint projection shape differs from the model")
+                    part_prefix = TEXT_PREFIX + "." + name.removesuffix(".weight")
+                    if loader.linear_format(part_prefix) == "exl3":
+                        bits = int(config.quantization[part_prefix]["bits"])
+                        stored = manifest.tensors[part_prefix + ".trellis"].shape
+                        if len(stored) != 3 or (stored[1] * 16, stored[0] * 16, stored[2]) != (*parameter.shape, 16 * bits):
+                            raise ValueError(f"{name}: checkpoint EXL3 trellis shape differs from the model")
+                    else:
+                        stored = manifest.tensors[TEXT_PREFIX + "." + name].shape
+                        if len(stored) != 2 or (stored[0], 2 * stored[1]) != tuple(parameter.shape):
+                            raise ValueError(f"{name}: checkpoint projection shape differs from the model")
                     continue
                 prefix = TEXT_PREFIX + "." + name.removesuffix(".weight")
                 if name.endswith(".weight") and prefix in config.quantization:

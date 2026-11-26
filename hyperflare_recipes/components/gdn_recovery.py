@@ -412,6 +412,10 @@ class PreparedRecoveredRecurrence:
                 if self.fused_convolution:
                     if projected is None:
                         raise ValueError("functional fused GDN recovery requires projected QKV")
+                    if projected.stride(1) != 1 or (
+                        projected.shape[0] > 1 and projected.stride(0) != self.prepare_options["INPUT_STRIDE"]
+                    ):
+                        raise ValueError("fused GDN recovery projected QKV strides differ from preparation")
                     operands = self.convolution_operands
                     if metadata is not None:
                         operands = (*operands[:2], metadata.convolution_slots, metadata.fresh,

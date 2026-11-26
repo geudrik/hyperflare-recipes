@@ -112,13 +112,18 @@ class TensorFP8Projection:
         output, quantized = self.output, self.quantized
         if output is None:
             quantized = (source.float() / self.weight.input_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+            shape, stride, dtype = self.output_layout
             if self.use_scaled_mm:
-                shape, stride, dtype = self.output_layout
                 output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
                 _scaled_mm_out(quantized, self.weight.packed.values, self.unit_scale,
                                self.weight.packed.output_scale, output)
                 return output
-            return blockscaled.mm(quantized, self.weight.packed, plan=self.plan)
+            result = blockscaled.mm(quantized, self.weight.packed, plan=self.plan)
+            if shape[0] > 1 and stride != (self.weight.packed.out_features, 1):
+                output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+                output.copy_(result)
+                return output
+            return result
         quantized.copy_((source.float() / self.weight.input_scale).clamp(-448, 448))
         if self.use_scaled_mm:
             _scaled_mm_out(quantized, self.weight.packed.values, self.unit_scale,

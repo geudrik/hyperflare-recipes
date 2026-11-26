@@ -59,8 +59,14 @@ class PreparedMLP:
                 raise ValueError("MLP buffers require contiguous BF16 storage with matching geometry and device")
 
         def projection(input, weight, out, suffix, bias, *, preencoded=None):
+            from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
             from hyperflare_recipes.components.block_fp8 import BlockFP8Projection, BlockFP8Weight
+            from hyperflare_recipes.components.trellis_projection import TrellisProjection
 
+            if isinstance(weight, PreparedTrellis256DenseWeight):
+                if bias is not None:
+                    raise ValueError("EXL3 Trellis MLP projections do not support bias")
+                return TrellisProjection(input, weight, out, session=session, name=f"{name}.{suffix}", workspace=workspace)
             if isinstance(weight, BlockFP8Weight):
                 if bias is not None or preencoded is not None:
                     raise ValueError("block-FP8 MLP projections do not support bias or preencoded MXFP8 inputs")

@@ -177,6 +177,22 @@ class QwenWeightLoader(DirectWeightLoader):
         ids = _expert_ids(layer, expert_ids)
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
         fmt, mode = expert_format(self.quantization, prefix)
+        if fmt == "exl3":
+            if expert_ids is not None:
+                raise ValueError("EXL3 Qwen layers load all 512 experts together")
+            extent = self.shard.partition(640, alignment=32)
+            local = extent[1] - extent[0]
+            if local % 128 != 0:
+                raise ValueError(
+                    f"EXL3 Qwen routed experts require rank-local intermediate width divisible by 128, got {local}"
+                )
+            manifest_path = self.quantization[prefix]["manifest"]
+            return self.load_exl3_experts(
+                layer, manifest_path=manifest_path, num_experts=512,
+                hidden_size=2560, intermediate_size=640, intermediate_range=extent,
+                activation="silu", swiglu_limit=None,
+                activation_mode="a16" if self.force_moe_decode_a16 else mode,
+            )
         activation_options = {}
         if self.force_moe_decode_a16:
             if fmt not in ("nvfp4", "nvfp4_csf"):

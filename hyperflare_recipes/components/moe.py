@@ -230,6 +230,13 @@ class PreparedRoutedExperts:
                 tensor = getattr(representation.value, field, None)
                 if tensor is not None:
                     record_numeric_tensor(tensor)
+            trellis = getattr(representation.value, "trellis", None)
+            if trellis is not None:
+                for field in ("gate_suh", "up_suh", "intermediate_rotations", "down_svh",
+                              "fc1_pair_modes", "fc2_pair_modes"):
+                    tensor = getattr(trellis, field, None)
+                    if tensor is not None:
+                        record_numeric_tensor(tensor)
         decoder = experts._impl.nvfp4_csf
         if decoder is not None:
             # Compressed records contain numeric offsets, not device pointers.

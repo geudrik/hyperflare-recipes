@@ -36,7 +36,15 @@ for _container, _fields in (
      ('packed', 'w13_scales', 'w2_scales')),
     ('b12x.moe.fused_moe._impl.B12XFP4ExpertWeights',
      ('a1_gscale', 'w1_fp4', 'w1_blockscale', 'w1_alphas',
-      'a2_gscale', 'w2_fp4', 'w2_blockscale', 'w2_alphas')),
+      'a2_gscale', 'w2_fp4', 'w2_blockscale', 'w2_alphas', 'representation')),
+    ('b12x.moe.fused_moe._impl._PreparedWeightRepresentation', ('value',)),
+    ('b12x.moe._shared.kernels.w4a16.prepare.W4A16PackedWeights', ()),
+    ('b12x.moe._shared.kernels.w4a16.prepare.W4A16ModelOptWeights', ()),
+    ('b12x.moe._shared.kernels.w4a16.prepare.W4A16FC2Weights', ()),
+    ('b12x.moe._shared.kernels.w4a16.prepare.PreparedW4A16MoeWeights', ('trellis',)),
+    ('b12x.moe._shared.kernels.w4a16.prepare.TrellisWeightState',
+     ('gate_suh', 'up_suh', 'intermediate_rotations', 'down_svh',
+      'fc1_pair_modes', 'fc2_pair_modes')),
     ('b12x.moe.fused_moe.weights.PreparedExperts', ('_impl',)),
     # b12x packed linear weight objects hold the stored projection bytes.
     ('b12x.gemm.blockscaled._linear.MXFP8LinearWeight', ('weight',)),
@@ -575,6 +583,66 @@ def quantize_bf16_linear_as_mxfp8(weight, *, retain_scale_rows=True):
     padded = (columns + 127) // 128 * 128
     source = weight if columns == padded else torch.nn.functional.pad(weight, (0, padded - columns))
     return MXFP8LinearWeight(quantize_mxfp8_rows_torch(source, retain_scale_rows=retain_scale_rows, allocate=persistent_empty), columns, padded, rows)
+
+
+def prepare_exlr8_experts(
+    root, layer_index, *, device, num_experts, hidden_size, intermediate_size,
+    profile=None, intermediate_range=None, activation="silu", swiglu_limit=None,
+    activation_mode=None, manifest=None,
+):
+    """Load and prepare one projection-uniform `exlr8` (K2/K3/K4) MoE layer shard via b12x."""
+    from pathlib import Path
+    import torch
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.checkpoints.exlr8 import (
+        read_exlr8_layer,
+        read_exlr8_manifest,
+        trellis_from_exlr8,
+    )
+
+    first, last = _aligned_range(intermediate_range, intermediate_size, 128)
+    local = last - first
+    root_path = Path(root)
+    if manifest is None:
+        manifest = read_exlr8_manifest(root_path, profile=profile)
+    layer = read_exlr8_layer(
+        root_path,
+        manifest,
+        layer_index,
+        first_slot=first // 32,
+        slot_count=local // 32,
+    )
+    if (layer.num_experts != num_experts or layer.hidden_size != hidden_size
+            or layer.global_intermediate_size != intermediate_size):
+        raise ValueError(
+            f"exlr8 layer {layer_index} geometry ({layer.num_experts}, {layer.hidden_size}, "
+            f"{layer.global_intermediate_size}) differs from expected "
+            f"({num_experts}, {hidden_size}, {intermediate_size})"
+        )
+    if activation_mode is None:
+        can_a8 = (
+            layer.codebook in ("lut_e4m3", "mul1_e4m3")
+            and hidden_size % 128 == 0
+            and local % 128 == 0
+        )
+        activation_mode = "a8" if can_a8 else "a16"
+    source_meta, source_weights = trellis_from_exlr8(layer)
+    plan = moe.plan_weights(
+        source=source_meta,
+        activation=moe.ActivationSpec(
+            mode=activation_mode,
+            nonlinearity=activation,
+            io_dtype=torch.bfloat16,
+            rotation_dtype=torch.float16,
+            swiglu_limit=swiglu_limit,
+        ),
+        geometry=moe.MoEGeometry(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=local,
+        ),
+    )
+    return moe.prepare_weights(plan=plan, weights=source_weights, device=device)
 
 
 def _read_mode():
@@ -1142,6 +1210,78 @@ class DirectWeightLoader:
                            in_features=columns)
         return pack_weight(values, scales, recipe="mxfp8", allocate=allocate)
 
+    def load_exl3_experts(
+        self, layer_index, *, manifest_path, num_experts, hidden_size, intermediate_size,
+        intermediate_range=None, activation="silu", swiglu_limit=None, verify_sha=False,
+        activation_mode=None,
+    ):
+        """Load one uniform `exl3-v1` MoE layer shard via b12x without requantization."""
+        from pathlib import Path
+        import torch
+        from b12x.moe import fused_moe as moe
+        from b12x.moe.checkpoints.exl3 import read_exl3_layer, read_exl3_manifest, trellis_from_exl3
+
+        self._require_open()
+        first, last = _aligned_range(intermediate_range, intermediate_size, 32)
+        local = last - first
+        manifest_file = Path(manifest_path)
+        if not manifest_file.is_absolute():
+            manifest_file = Path(self.manifest.snapshot) / manifest_file
+        exl3_dir = manifest_file.parent if manifest_file.name == "exl3-manifest.json" else manifest_file
+        manifest = read_exl3_manifest(exl3_dir)
+        geom = manifest.geometry
+        if (geom.num_experts != num_experts or geom.hidden_size != hidden_size
+                or geom.intermediate_size != intermediate_size):
+            raise ValueError(
+                f"EXL3 manifest geometry ({geom.num_experts}, {geom.hidden_size}, {geom.intermediate_size}) "
+                f"differs from expected ({num_experts}, {hidden_size}, {intermediate_size})"
+            )
+        if activation_mode is None:
+            can_a8 = (
+                manifest.codebook in ("lut_e4m3", "mul1_e4m3")
+                and not manifest.hadamard.intermediate_hadamard
+                and hidden_size % 128 == 0
+                and local % 128 == 0
+            )
+            activation_mode = "a8" if can_a8 else "a16"
+        layer = read_exl3_layer(
+            exl3_dir, manifest, layer_index,
+            first_slot=first // 32, slot_count=local // 32, verify_sha=verify_sha,
+        )
+        source_meta, source_weights = trellis_from_exl3(layer)
+        plan = moe.plan_weights(
+            source=source_meta,
+            activation=moe.ActivationSpec(
+                mode=activation_mode, nonlinearity=activation, io_dtype=torch.bfloat16,
+                rotation_dtype=torch.float16, swiglu_limit=swiglu_limit,
+            ),
+            geometry=moe.MoEGeometry(
+                num_experts=num_experts, hidden_size=hidden_size, intermediate_size=local,
+            ),
+        )
+        return moe.prepare_weights(plan=plan, weights=source_weights, device=self.device)
+
+    def load_exlr8_experts(
+        self, layer_index, *, num_experts, hidden_size, intermediate_size,
+        profile=None, root=None, intermediate_range=None, activation="silu",
+        swiglu_limit=None, activation_mode=None,
+    ):
+        """Load one projection-uniform `exlr8` (K2/K3/K4) MoE layer shard via b12x."""
+        self._require_open()
+        return prepare_exlr8_experts(
+            self.manifest.snapshot if root is None else root,
+            layer_index,
+            device=self.device,
+            profile=profile,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            intermediate_range=intermediate_range,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            activation_mode=activation_mode,
+        )
+
     def load_block_quant_experts(self, prefixes, *, hidden_size, intermediate_size,
                                  intermediate_range=None, projection_names=("up_proj", "down_proj"),
                                  activation="relu2"):
@@ -1209,15 +1349,33 @@ class DirectWeightLoader:
         from ignition.preparation.tensor_metadata import record_numeric_tensor
 
         self._require_open()
+        stacked = isinstance(prefix, str) and f"{prefix}.up_proj.weight" in self._sources
         sources = {}
-        for projection in ("up", "gate", "down"):
-            name = f"{prefix}.{projection}_proj.weight"
-            source = self._sources[name]
-            shape = ((num_experts, hidden_size, intermediate_size) if projection == "down"
-                     else (num_experts, intermediate_size, hidden_size))
-            if source.dtype != torch.bfloat16 or source.shape != shape:
-                raise ValueError(f"{name}: storage disagrees with BF16 expert geometry")
-            sources[projection] = source
+        if stacked:
+            for projection in ("up", "gate", "down"):
+                name = f"{prefix}.{projection}_proj.weight"
+                source = self._sources[name]
+                shape = ((num_experts, hidden_size, intermediate_size) if projection == "down"
+                         else (num_experts, intermediate_size, hidden_size))
+                if source.dtype != torch.bfloat16 or source.shape != shape:
+                    raise ValueError(f"{name}: storage disagrees with BF16 expert geometry")
+                sources[projection] = source
+        else:
+            prefixes = (tuple(f"{prefix}.{i}" for i in range(num_experts))
+                        if isinstance(prefix, str) else tuple(prefix))
+            if len(prefixes) != num_experts:
+                raise ValueError(f"expected {num_experts} BF16 expert prefixes, got {len(prefixes)}")
+            for projection in ("up", "gate", "down"):
+                shape = ((hidden_size, intermediate_size) if projection == "down"
+                         else (intermediate_size, hidden_size))
+                items = []
+                for p in prefixes:
+                    name = f"{p}.{projection}_proj.weight"
+                    source = self._sources[name]
+                    if source.dtype != torch.bfloat16 or source.shape != shape:
+                        raise ValueError(f"{name}: storage disagrees with BF16 expert geometry")
+                    items.append(source)
+                sources[projection] = tuple(items)
         if hidden_size % 128:
             raise ValueError("NVFP4 W4A16 experts require hidden size divisible by 128")
         first, last = _aligned_range(intermediate_range, intermediate_size, 16)
@@ -1244,9 +1402,9 @@ class DirectWeightLoader:
         stream = torch.cuda.current_stream(self.device)
         stream.synchronize()
         for expert in range(num_experts):
-            self._copy(up_gate[:local], sources["up"][expert, first:last])
-            self._copy(up_gate[padded:padded + local], sources["gate"][expert, first:last])
-            self._copy(down_stage, sources["down"][expert, :, first:last])
+            self._copy(up_gate[:local], sources["up"][expert][first:last])
+            self._copy(up_gate[padded:padded + local], sources["gate"][expert][first:last])
+            self._copy(down_stage, sources["down"][expert][:, first:last])
             self._session.flush()
             down[:, :local].copy_(down_stage)
             for source, values, scales, gains in ((up_gate, w13, s13, g13), (down, w2, s2, g2)):

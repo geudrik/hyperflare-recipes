@@ -251,6 +251,15 @@ class GlmWeightLoader(DirectWeightLoader):
 
         extent = self.shard.partition(2048, alignment=128)
         fmt, mode = expert_format(self.quantization, prefix)
+        if fmt == "exl3":
+            if expert_ids is not None:
+                raise ValueError("EXL3 GLM layers load all 288 experts together")
+            manifest_path = self.quantization[prefix]["manifest"]
+            return self.load_exl3_experts(
+                layer, manifest_path=manifest_path, num_experts=288,
+                hidden_size=4096, intermediate_size=2048, intermediate_range=extent,
+                activation="silu", swiglu_limit=10.0, activation_mode=mode,
+            )
         if fmt == "mxfp8":
             return self.load_mxfp8_experts(prefixes, hidden_size=4096, intermediate_size=2048,
                 intermediate_range=extent, swiglu_limit=10.0)

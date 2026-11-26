@@ -173,12 +173,20 @@ def _mlp(prefix, *, mtp=False, quantization=None):
         from ignition.preparation.quantization import expert_format
 
         fmt, mode = expert_format(quantization, f"{prefix}.experts")
-        expert_quant = ("CSF_SLAB" if quantization[f"{prefix}.experts"]["weight_scale_encoding"] == "csf" else "CSF") if fmt == "nvfp4_csf" else "MXFP4" if fmt == "mxfp4" else "W4A16_NVFP4" if mode == "a16" else "NVFP4"
+        expert_quant = (
+            "EXL3" if fmt == "exl3" else
+            ("CSF_SLAB" if quantization[f"{prefix}.experts"]["weight_scale_encoding"] == "csf" else "CSF")
+            if fmt == "nvfp4_csf" else
+            "MXFP4" if fmt == "mxfp4" else
+            "W4A16_NVFP4" if mode == "a16" else
+            "NVFP4"
+        )
     for proj, rows, columns in (("gate_proj", 640, 2560), ("up_proj", 640, 2560), ("down_proj", 2560, 640)):
         yield from _linear(f"{prefix}.shared_expert.{proj}", rows, columns, None if mtp else "MXFP8",
                            quantization=quantization)
-        for expert in range(512):
-            yield from _linear(f"{prefix}.experts.{expert}.{proj}", rows, columns, expert_quant)
+        if expert_quant != "EXL3":
+            for expert in range(512):
+                yield from _linear(f"{prefix}.experts.{expert}.{proj}", rows, columns, expert_quant)
 
 
 def expected_tensors(quantization=None):

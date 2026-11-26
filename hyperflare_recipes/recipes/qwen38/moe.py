@@ -57,12 +57,15 @@ class QwenMoeWeights:
 
     @classmethod
     def load(cls, loader: QwenWeightLoader, layer: int, *, scale_scratch=None) -> QwenMoeWeights:
+        from ignition.preparation.quantization import expert_format
+
         shared = SharedExpertWeights.load(loader, layer)
+        fmt, _ = expert_format(loader.quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")
         return cls(
             loader.load_tensor(f"{TEXT_PREFIX}.layers.{layer}.mlp.gate.weight"),
             loader.load_experts(layer, scale_scratch=scale_scratch),
             shared,
-            experts_a4_prefill=loader.force_moe_decode_a16,
+            experts_a4_prefill=loader.force_moe_decode_a16 and fmt != "exl3",
         )
 
 

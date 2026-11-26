@@ -138,7 +138,7 @@ def _validate_config(config: dict) -> None:
         for name, recipe in expected.items():
             if name.endswith(".experts"):
                 fmt, mode = expert_format(actual, name)
-                if name.startswith("mtp.") and fmt == "nvfp4_csf":
+                if name.startswith("mtp.") and fmt in ("nvfp4_csf", "exl3"):
                     raise CheckpointError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
             elif name == f"{qwen38.PLE_PREFIX}.ngram_embedding":
                 if actual.get(name) != recipe:
@@ -224,10 +224,31 @@ def inspect_qwen38_checkpoint(snapshot: str | Path) -> CheckpointManifest:
     generation = read_json("generation_config.json")
     indexed = _inspect_indexed_checkpoint(snapshot, index)
     tensors, shards = indexed.tensors, indexed.shards
-    _validate_tensors(tensors, quantized_layers(config))
+    quant = quantized_layers(config)
+    _validate_tensors(tensors, quant)
+    exl3_manifests = sorted({
+        entry["manifest"]
+        for name, entry in quant.items()
+        if name.endswith(".experts") and entry.get("quant_algo") == "EXL3"
+    })
+    for rel_manifest in exl3_manifests:
+        mpath = Path(rel_manifest)
+        if not mpath.is_absolute():
+            mpath = snapshot / mpath
+        if mpath.is_dir():
+            mpath = mpath / "exl3-manifest.json"
+        if not mpath.is_file():
+            raise CheckpointError(f"missing required EXL3 manifest: {rel_manifest}")
     header_digest = hashlib.sha256()
     for shard in shards:
         header_digest.update(shard.path.encode() + b"\0" + bytes.fromhex(shard.header_sha256))
+    for rel_manifest in exl3_manifests:
+        mpath = Path(rel_manifest)
+        if not mpath.is_absolute():
+            mpath = snapshot / mpath
+        if mpath.is_dir():
+            mpath = mpath / "exl3-manifest.json"
+        header_digest.update(rel_manifest.encode() + b"\0" + hashlib.sha256(mpath.read_bytes()).digest())
     return CheckpointManifest(
         snapshot, MappingProxyType(tensors), tuple(shards), MappingProxyType(metadata),
         header_digest.hexdigest(), MappingProxyType(generation),

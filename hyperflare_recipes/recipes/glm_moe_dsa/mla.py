@@ -301,7 +301,8 @@ def _norm_rope_and_write_fp8_index_keys_kernel(
     )
 
 
-def norm_rope_and_write_fp8_index_keys(
+@torch.library.custom_op("flare::glm_dsa_write_index_keys", mutates_args=("index_cache",))
+def _norm_rope_and_write_fp8_index_keys_op(
     raw_keys: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor,
@@ -309,10 +310,9 @@ def norm_rope_and_write_fp8_index_keys(
     inv_freq: torch.Tensor,
     slots: torch.Tensor,
     index_cache: torch.Tensor,
-    *,
-    eps: float = INDEX_EPS,
+    eps: float,
 ) -> None:
-    torch.library.wrap_triton(_norm_rope_and_write_fp8_index_keys_kernel)[(raw_keys.shape[0],)](
+    _norm_rope_and_write_fp8_index_keys_kernel[(raw_keys.shape[0],)](
         raw_keys,
         weight,
         bias,
@@ -325,6 +325,43 @@ def norm_rope_and_write_fp8_index_keys(
         index_cache.stride(0),
         float(eps),
         num_warps=4,
+    )
+
+
+@_norm_rope_and_write_fp8_index_keys_op.register_fake
+def _fake_norm_rope_and_write_fp8_index_keys_op(
+    raw_keys: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    slots: torch.Tensor,
+    index_cache: torch.Tensor,
+    eps: float,
+) -> None:
+    pass
+
+
+def norm_rope_and_write_fp8_index_keys(
+    raw_keys: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    slots: torch.Tensor,
+    index_cache: torch.Tensor,
+    *,
+    eps: float = INDEX_EPS,
+) -> None:
+    _norm_rope_and_write_fp8_index_keys_op(
+        raw_keys,
+        weight,
+        bias,
+        positions,
+        inv_freq,
+        slots,
+        index_cache,
+        float(eps),
     )
 
 

@@ -569,7 +569,7 @@ class PreparedDecoder:
                 slots=slots,
                 visible=visible,
                 num_valid_tokens=num_valid_tokens,
-                shared_selection=selection,
+                shared_selection=None if layer.attention.full_indexer else selection,
             )
         if update is not None:
             residual.add_(update)

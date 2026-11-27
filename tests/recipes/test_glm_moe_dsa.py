@@ -258,3 +258,79 @@ def test_slot_mapping_and_mtp_shared_index_append():
     assert upd_lens.tolist() == [4, 2048]
     assert upd_phys[0, :4].tolist() == [320, 321, 322, 576]
     assert upd_phys[1, 2047].item() == 9999
+
+
+def test_prepared_decoder_resets_shared_selection_on_full_indexer_layers():
+    from hyperflare_recipes.recipes.glm_moe_dsa.decoder import PreparedDecoder
+
+    seen = []
+
+    class _StubLayer:
+        def __init__(self, index: int, full_indexer: bool):
+            self.index = index
+            self.attention = SimpleNamespace(full_indexer=full_indexer)
+
+        def normalize(self, residual, update, normalized):
+            return residual if update is None else residual + update
+
+        def __call__(
+            self,
+            normalized,
+            residual,
+            *,
+            positions,
+            token_page_table,
+            slots,
+            visible,
+            num_valid_tokens,
+            shared_selection,
+        ):
+            seen.append((self.index, self.attention.full_indexer, shared_selection))
+            if self.attention.full_indexer:
+                assert shared_selection is None
+                out_selection = (f"phys-{self.index}", f"len-{self.index}")
+            else:
+                assert shared_selection is not None
+                out_selection = shared_selection
+            return normalized, None, out_selection
+
+    decoder = object.__new__(PreparedDecoder)
+    decoder.has_draft = False
+    decoder.embedding = lambda *, token_ids, num_rows: torch.zeros((token_ids.numel(), 8), dtype=torch.bfloat16)
+    decoder.layers = (
+        _StubLayer(0, True),
+        _StubLayer(1, True),
+        _StubLayer(2, True),
+        _StubLayer(3, False),
+        _StubLayer(4, False),
+        _StubLayer(6, True),
+        _StubLayer(7, False),
+    )
+    decoder.full_norm = None
+    decoder.sampled_norm = lambda residual, indices: residual[indices]
+    decoder.head = lambda sampled: sampled
+
+    metadata = SimpleNamespace(
+        token_ids=torch.tensor([1, 2], dtype=torch.int64),
+        live_counts=torch.tensor([2], dtype=torch.int32),
+        positions=torch.tensor([0, 1], dtype=torch.int64),
+        token_page_table=torch.tensor([[0], [0]], dtype=torch.int32),
+        sample_indices=torch.tensor([1], dtype=torch.int64),
+    )
+    decoder(metadata)
+
+    assert seen == [
+        (0, True, None),
+        (1, True, None),
+        (2, True, None),
+        (3, False, ("phys-2", "len-2")),
+        (4, False, ("phys-2", "len-2")),
+        (6, True, None),
+        (7, False, ("phys-6", "len-6")),
+    ]
+
+
+def test_fp8_index_key_writer_declares_index_cache_mutation():
+    schema = torch.ops.flare.glm_dsa_write_index_keys.default._schema
+    mutated = [arg.name for arg in schema.arguments if arg.alias_info is not None and arg.alias_info.is_write]
+    assert mutated == ["index_cache"]

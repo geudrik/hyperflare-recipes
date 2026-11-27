@@ -120,6 +120,7 @@ RECIPE = Recipe(
             stored_bytes=348_383_061_393,
             device_bytes=333_161_883_136,
             draft_bytes=6_800_817_984,
+            scale_compressed_device_bytes={"csf": 329_382_311_912},
             expansion_bytes=2 << 30,
         ),
         Checkpoint(

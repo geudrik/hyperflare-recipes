@@ -304,15 +304,40 @@ class GlmDsaWeightLoader(DirectWeightLoader):
             index_k_norm_bias=k_norm_b,
         )
 
+    def _load_tensor_fp8_as_bf16(self, prefix: str, *, rows=None, columns=None) -> torch.Tensor:
+        source = self._sources[f"{prefix}.weight"]
+        scale_src = self._sources[f"{prefix}.weight_scale"]
+        r0, r1 = (0, source.shape[0]) if rows is None else rows
+        c0, c1 = (0, source.shape[1]) if columns is None else columns
+        w_fp8 = torch.empty((r1 - r0, c1 - c0), dtype=torch.float8_e4m3fn, device=self.device)
+        s_fp32 = torch.empty(scale_src.shape, dtype=torch.float32, device=self.device)
+        self._copy(w_fp8, source[r0:r1, c0:c1])
+        self._copy(s_fp32, scale_src)
+        self._session.flush()
+        out = (w_fp8.to(torch.float32) * s_fp32.reshape(())).to(torch.bfloat16)
+        del w_fp8, s_fp32
+        return out
+
     def _load_mlp_pair(self, prefix: str, intermediate_size: int) -> MLPWeights:
         extent = self.shard.partition(intermediate_size, alignment=128)
-        gate_up = _pack_dense_projection(
-            self.load_linear_group(
-                (f"{prefix}.gate_proj", f"{prefix}.up_proj"),
-                row_ranges=(extent, extent),
+        if self.linear_format(f"{prefix}.gate_proj") == "tensor_fp8":
+            gate_bf16 = self._load_tensor_fp8_as_bf16(f"{prefix}.gate_proj", rows=extent)
+            up_bf16 = self._load_tensor_fp8_as_bf16(f"{prefix}.up_proj", rows=extent)
+            gate_up = _pack_dense_projection(torch.cat((gate_bf16, up_bf16), dim=0))
+            del gate_bf16, up_bf16
+        else:
+            gate_up = _pack_dense_projection(
+                self.load_linear_group(
+                    (f"{prefix}.gate_proj", f"{prefix}.up_proj"),
+                    row_ranges=(extent, extent),
+                )
             )
-        )
-        down = _pack_dense_projection(self.load_linear(f"{prefix}.down_proj", columns=extent))
+        if self.linear_format(f"{prefix}.down_proj") == "tensor_fp8":
+            down_bf16 = self._load_tensor_fp8_as_bf16(f"{prefix}.down_proj", columns=extent)
+            down = _pack_dense_projection(down_bf16)
+            del down_bf16
+        else:
+            down = _pack_dense_projection(self.load_linear(f"{prefix}.down_proj", columns=extent))
         return MLPWeights(gate_up, down)
 
     def load_experts(self, layer: int):

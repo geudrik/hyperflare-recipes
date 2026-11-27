@@ -125,9 +125,9 @@ def _norm_rope_and_write_glm_nsa_kernel(
     amax = tl.max(tl.abs(grouped), axis=1)
     scale = amax * (1.0 / 448.0)
     scale = tl.where(scale > 0.0, scale, 1.0)
-    q = tl.minimum(tl.maximum(grouped / scale[:, None], -448.0), 448.0).to(tl.float8_e4m3fn)
+    q = tl.minimum(tl.maximum(grouped / scale[:, None], -448.0), 448.0).to(tl.float8e4nv)
     q_flat = tl.reshape(q, (512,))
-    tl.store(dst.to(tl.pointer_type(tl.float8_e4m3fn)) + d512, q_flat)
+    tl.store(dst.to(tl.pointer_type(tl.float8e4nv)) + d512, q_flat)
     g4 = tl.arange(0, 4)
     tl.store((dst + 512).to(tl.pointer_type(tl.float32)) + g4, scale)
 
@@ -293,7 +293,7 @@ def _norm_rope_and_write_fp8_index_keys_kernel(
         dim < 128,
         slot >= 0,
         cache_stride,
-        PAGE_TOKENS,
+        64,
         128,
         448.0,
         HADAMARD=True,
